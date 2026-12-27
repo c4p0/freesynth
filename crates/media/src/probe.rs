@@ -30,10 +30,14 @@ impl Rational {
         (num > 0 && den > 0).then_some(Self { num, den })
     }
 
+    /// The highest frame rate accepted: ffmpeg silently lowers rates a little above it.
+    pub const MAX_RATE: f64 = 1e6;
+
     /// A rational close to `value` (for frame rates given as decimals such as 29.97), or `None`
-    /// when `value` is not positive or rounds to zero thousandths.
+    /// when `value` is not positive, rounds to zero thousandths, or is above
+    /// [`MAX_RATE`](Self::MAX_RATE).
     pub fn approximate(value: f64) -> Option<Self> {
-        if !value.is_finite() || value <= 0.0 {
+        if !(value > 0.0 && value <= Self::MAX_RATE) {
             return None;
         }
         // Common NTSC rates first, then thousandths.
@@ -284,7 +288,7 @@ mod tests {
         assert_eq!(Rational::approximate(24.0), Some(Rational::new(24, 1)));
         assert_eq!(Rational::approximate(12.5), Some(Rational::new(12500, 1000)));
         assert_eq!(Rational::approximate(0.001), Some(Rational::new(1, 1000)));
-        for bad in [0.0004, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for bad in [0.0004, 0.0, -1.0, 2e6, 1e300, f64::NAN, f64::INFINITY] {
             assert_eq!(Rational::approximate(bad), None, "{bad}");
         }
         assert_eq!(Rational::new(30000, 1001).to_string(), "30000/1001");

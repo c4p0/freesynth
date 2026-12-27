@@ -756,7 +756,7 @@ impl Project {
         if let Some(fps) = self.media.fps
             && Rational::approximate(fps).is_none()
         {
-            return Err(Error::Project(format!("media.fps must be at least 0.001, not {fps}")));
+            return Err(Error::Project(format!("media.fps must be from 0.001 to 1000000, not {fps}")));
         }
         let depth = o.depth()?;
         if !o.frames.is_empty() && is_video_path(&o.frames) {
@@ -1193,9 +1193,9 @@ mod tests {
         p.guides.video = 0.0;
         assert!(p.validate().is_err());
         p.guides.video = 4.0;
-        for bad in [0.0, -1.0, 0.0001, f64::NAN] {
+        for bad in [0.0, -1.0, 0.0001, 1e300, f64::NAN] {
             p.media.fps = Some(bad);
-            assert!(p.validate().unwrap_err().to_string().contains("media.fps must be at least"), "{bad}");
+            assert!(p.validate().unwrap_err().to_string().contains("media.fps must be from 0.001"), "{bad}");
         }
         p.media.fps = Some(0.5);
         p.validate().unwrap();
