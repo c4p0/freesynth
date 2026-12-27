@@ -192,9 +192,10 @@ fn failures_are_clear() {
 fn high_bit_depth_rgb_keeps_its_colours() {
     let Some(ff) = ffmpeg() else { return };
     let dir = scratch("rgb16");
-    let (w, h) = (16, 4);
+    // Not lower: ffmpeg 6.1 damages FFV1 frames with fewer rows than the encoder has slices.
+    let (w, h) = (16, 16);
     let colours = [[200u8, 60, 30, 255], [255, 0, 0, 255], [0, 0, 255, 255], [30, 60, 200, 255]];
-    let img = Image::from_raw(w, h, 4, (0..w * h).flat_map(|i| colours[i / w]).collect());
+    let img = Image::from_raw(w, h, 4, (0..w * h).flat_map(|i| colours[i / w / 4]).collect());
     for codec in [Codec::Ffv1, Codec::Png] {
         let path = dir.join(format!("{}.mkv", codec.name()));
         let settings = EncodeSettings { codec, depth: BitDepth::Sixteen, ..EncodeSettings::default() };
