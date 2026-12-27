@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use freesynth_video::plan::{ChainOutput, Pass, Plan};
 use serde::{Deserialize, Serialize};
@@ -256,64 +256,49 @@ impl Manifest {
 /// An exclusive lock on a cache directory, so that two renders of one project do not write
 /// the same files at once. Released on drop.
 pub struct CacheLock {
-    path: PathBuf,
+    file: fs::File,
 }
 
-/// Age from which a lock file that names no process counts as left behind.
-const UNNAMED_LOCK_AGE: Duration = Duration::from_secs(10);
-
 impl CacheLock {
-    /// Takes the lock of `cache_dir`. A lock left by a process that no longer runs is taken
-    /// over (checked on Linux; elsewhere remove the `lock` file by hand), and so is one that
-    /// names no process, once it is older than a render takes to write its id
-    /// ([`UNNAMED_LOCK_AGE`]).
+    /// Takes the lock of `cache_dir`. The operating system holds it on the open `lock` file and
+    /// releases it when the process ends, however it ends, so a file left behind blocks nobody.
+    /// The file stays in place: removing it would let two renders lock two different files.
     pub fn acquire(cache_dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(cache_dir).map_err(|source| Error::Io { path: cache_dir.to_owned(), source })?;
         let path = cache_dir.join("lock");
-        for _ in 0..2 {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let lock = Self { path };
-                    // Without the id nobody could tell whose lock it is; dropping it removes it.
-                    if let Err(source) = write!(f, "{}", std::process::id()) {
-                        return Err(Error::Io { path: lock.path.clone(), source });
-                    }
-                    return Ok(lock);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let owner = fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
-                    let stale = match owner {
-                        Some(pid) => {
-                            pid != std::process::id()
-                                && cfg!(target_os = "linux")
-                                && !Path::new(&format!("/proc/{pid}")).exists()
-                        }
-                        // Left by a process that ended between creating the file and writing it.
-                        None => fs::metadata(&path)
-                            .and_then(|m| m.modified())
-                            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > UNNAMED_LOCK_AGE)),
-                    };
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(Error::Project(format!(
-                        "another render of this project is running (process {}); if not, delete '{}'",
-                        owner.map_or_else(|| "?".to_owned(), |p| p.to_string()),
-                        path.display()
-                    )));
-                }
-                Err(source) => return Err(Error::Io { path, source }),
+        let mut file = match fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) {
+            Ok(f) => f,
+            Err(source) => return Err(Error::Io { path, source }),
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                let owner = fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                return Err(Error::Project(format!(
+                    "another render of this project is running{} (it holds '{}')",
+                    owner.map_or_else(String::new, |p| format!(" (process {p})")),
+                    path.display()
+                )));
+            }
+            Err(fs::TryLockError::Error(source)) => {
+                return Err(Error::Project(format!(
+                    "cannot lock '{}': {source}; if its file system has no file locks, use a cache folder on another \
+                     one",
+                    path.display()
+                )));
             }
         }
-        Err(Error::Project(format!("cannot take the render lock '{}'", path.display())))
+        // Only for the message above; the lock holds without it.
+        let _ = file.set_len(0).and_then(|()| write!(file, "{}", std::process::id()));
+        Ok(Self { file })
     }
 }
 
 impl Drop for CacheLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Not left to closing the file: a child process that another thread is starting (ffmpeg)
+        // holds a copy of it for a moment, and the lock with it.
+        let _ = self.file.unlock();
     }
 }
 
@@ -432,12 +417,34 @@ mod tests {
         drop(lock);
         drop(CacheLock::acquire(&dir).unwrap());
 
-        // A lock without a process id: another render may be about to write it, unless it is old.
-        let file = fs::File::create(dir.join("lock")).unwrap();
-        assert!(CacheLock::acquire(&dir).is_err());
-        file.set_modified(std::time::SystemTime::now() - 2 * UNNAMED_LOCK_AGE).unwrap();
-        drop(CacheLock::acquire(&dir).unwrap());
-        assert!(!dir.join("lock").exists());
+        // A file left behind does not count as a lock, whatever process it names.
+        for left in [std::process::id().to_string(), String::new()] {
+            fs::write(dir.join("lock"), left).unwrap();
+            drop(CacheLock::acquire(&dir).unwrap());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A child process started by another thread holds copies of the open files until it runs its
+    /// program, so closing the lock file is not enough to release the lock.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_released_while_other_threads_start_programs() {
+        let dir = crate::test_util::scratch("lock-fork");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let failed = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::process::Command::new("true").status().unwrap();
+                    }
+                });
+            }
+            let failed = (0..20_000).filter(|_| CacheLock::acquire(&dir).is_err()).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 }
