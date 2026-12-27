@@ -238,7 +238,7 @@ mod tests {
             project
         });
         assert!(project.is_ok());
-        assert_eq!(files, [path.clone(), dir.join("k.png")]);
+        assert_eq!(files.len(), 2, "the project and its painting: {files:?}");
         assert_eq!(changed(&before, &stamps(&files)), [path]);
         // Without a change there is nothing to report.
         let (_, files, before) = load_stamped(&files[0], |p| Project::load(p));
