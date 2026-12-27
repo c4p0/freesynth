@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use freesynth_video::plan::{ChainOutput, Pass, Plan};
 use serde::{Deserialize, Serialize};
@@ -258,9 +259,14 @@ pub struct CacheLock {
     path: PathBuf,
 }
 
+/// Age from which a lock file that names no process counts as left behind.
+const UNNAMED_LOCK_AGE: Duration = Duration::from_secs(10);
+
 impl CacheLock {
     /// Takes the lock of `cache_dir`. A lock left by a process that no longer runs is taken
-    /// over (checked on Linux; elsewhere remove the `lock` file by hand).
+    /// over (checked on Linux; elsewhere remove the `lock` file by hand), and so is one that
+    /// names no process, once it is older than a render takes to write its id
+    /// ([`UNNAMED_LOCK_AGE`]).
     pub fn acquire(cache_dir: &Path) -> Result<Self, Error> {
         fs::create_dir_all(cache_dir).map_err(|source| Error::Io { path: cache_dir.to_owned(), source })?;
         let path = cache_dir.join("lock");
@@ -268,16 +274,26 @@ impl CacheLock {
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(Self { path });
+                    let lock = Self { path };
+                    // Without the id nobody could tell whose lock it is; dropping it removes it.
+                    if let Err(source) = write!(f, "{}", std::process::id()) {
+                        return Err(Error::Io { path: lock.path.clone(), source });
+                    }
+                    return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let owner = fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
-                    let stale = owner.is_some_and(|pid| {
-                        pid != std::process::id()
-                            && cfg!(target_os = "linux")
-                            && !Path::new(&format!("/proc/{pid}")).exists()
-                    });
+                    let stale = match owner {
+                        Some(pid) => {
+                            pid != std::process::id()
+                                && cfg!(target_os = "linux")
+                                && !Path::new(&format!("/proc/{pid}")).exists()
+                        }
+                        // Left by a process that ended between creating the file and writing it.
+                        None => fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > UNNAMED_LOCK_AGE)),
+                    };
                     if stale {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -415,6 +431,13 @@ mod tests {
         assert!(CacheLock::acquire(&dir).is_err());
         drop(lock);
         drop(CacheLock::acquire(&dir).unwrap());
+
+        // A lock without a process id: another render may be about to write it, unless it is old.
+        let file = fs::File::create(dir.join("lock")).unwrap();
+        assert!(CacheLock::acquire(&dir).is_err());
+        file.set_modified(std::time::SystemTime::now() - 2 * UNNAMED_LOCK_AGE).unwrap();
+        drop(CacheLock::acquire(&dir).unwrap());
+        assert!(!dir.join("lock").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
