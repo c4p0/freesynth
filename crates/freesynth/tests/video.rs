@@ -182,15 +182,16 @@ fn a_sink_render_of_a_video_takes_the_lock() {
     let project = video_project(&dir);
     let lock = project.default_cache_dir().join("lock");
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
-    std::fs::write(&lock, std::process::id().to_string()).unwrap();
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
     let session = Session::new(Backend::Cpu).unwrap();
     let sink = MemorySink::new();
     let err = session.render_to(&project, None, &sink, None, &CancelToken::new()).unwrap_err().to_string();
     assert!(err.contains("another render of this project is running"), "{err}");
-    std::fs::remove_file(&lock).unwrap();
+    held.unlock().unwrap();
     let stats = session.render_to(&project, None, &sink, None, &CancelToken::new()).unwrap();
     assert_eq!(stats.frames, FRAMES);
-    assert!(!lock.exists(), "the lock is released");
+    std::fs::File::open(&lock).unwrap().try_lock().expect("the lock is released");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
