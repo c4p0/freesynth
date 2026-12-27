@@ -289,7 +289,7 @@ fn encode_settings(project: &Project, prepared: &Prepared) -> Result<(EncodeSett
         None => {
             let fps = project.media.fps.unwrap_or(25.0);
             let rate = Rational::approximate(fps)
-                .ok_or_else(|| Error::Project(format!("media.fps must be positive, not {fps}")))?;
+                .ok_or_else(|| Error::Project(format!("media.fps must be at least 0.001, not {fps}")))?;
             let colour = project.media.colour.clone().unwrap_or_default();
             (rate, colour.completed(1920, 1080, "yuv420p"), None)
         }
